@@ -1,12 +1,6 @@
 # waxyy
 
-A mood-driven pixel-art record player, written in Rust.
-
-The supplied 1196 × 1200 artwork is embedded as the authoritative interface
-layer and displayed by Ratatui through Kitty's graphics protocol. Dynamic
-elements are composited at fixed reference-image coordinates, so resizing the
-terminal cannot change the turntable's proportions. Five palettes recolor the scene:
-Calm, Focused, Energetic, Passionate, and Fever Dream.
+A mood-driven record player, built for terminals.
 
 ## BETA VISUALS
 
@@ -15,8 +9,6 @@ Visuals are in beta and subject to change with each iteration.
 ![Calm record player beta visual](assets/calm-visuals.gif)
 
 ## Run
-
-Install a current Rust toolchain, then:
 
 ```sh
 cargo run --release
