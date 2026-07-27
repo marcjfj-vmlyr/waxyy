@@ -1,0 +1,22 @@
+[package]
+name = "waxyy"
+version = "0.1.0"
+edition = "2021"
+description = "A mood-driven, pixel-art record player"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+crossterm = "0.29"
+font8x8 = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ratatui = "0.30"
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rodio = { version = "0.22", default-features = false, features = ["playback", "mp3", "wav"] }
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+strip = true
