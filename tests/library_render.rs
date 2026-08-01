@@ -13,10 +13,9 @@ fn public_renderer_reuses_a_full_size_framebuffer_across_states() {
         let frame = renderer.render(&SceneData {
             mood: Mood::Focused,
             song: "integration test",
-            artist: "waxyy",
+            artist: "test artist",
             bands: &bands,
             spin: phase,
-            needle_phase: phase,
             progress: 0.5,
             volume: 0.7,
             playing: true,

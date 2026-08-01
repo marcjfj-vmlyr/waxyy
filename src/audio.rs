@@ -17,6 +17,7 @@ use crate::{analysis::SampleTap, mood::Mood};
 pub enum AudioError {
     Device(rodio::DeviceSinkError),
     Decode(rodio::decoder::DecoderError),
+    NoTrack,
 }
 
 impl std::fmt::Display for AudioError {
@@ -24,6 +25,7 @@ impl std::fmt::Display for AudioError {
         match self {
             Self::Device(error) => write!(formatter, "audio output unavailable: {error}"),
             Self::Decode(error) => write!(formatter, "unsupported audio stream: {error}"),
+            Self::NoTrack => formatter.write_str("no record is loaded"),
         }
     }
 }
@@ -36,6 +38,7 @@ pub struct AudioEngine {
     tap: SampleTap,
     sample_rate: u32,
     media_frames: Arc<AtomicU64>,
+    source_bytes: Option<Arc<[u8]>>,
 }
 
 impl AudioEngine {
@@ -51,16 +54,40 @@ impl AudioEngine {
             tap,
             sample_rate: 44_100,
             media_frames,
+            source_bytes: None,
         })
     }
 
     pub fn load(&mut self, bytes: Vec<u8>, mood: Mood) -> Result<(), AudioError> {
+        self.load_shared(bytes.into(), mood)
+    }
+
+    pub fn load_shared(&mut self, bytes: Arc<[u8]>, mood: Mood) -> Result<(), AudioError> {
+        self.load_from_bytes(bytes.clone(), mood, Duration::ZERO)?;
+        self.source_bytes = Some(bytes);
+        Ok(())
+    }
+
+    pub fn seek(&mut self, position: Duration, mood: Mood) -> Result<(), AudioError> {
+        let bytes = self.source_bytes.clone().ok_or(AudioError::NoTrack)?;
+        self.load_from_bytes(bytes, mood, position)
+    }
+
+    fn load_from_bytes(
+        &mut self,
+        bytes: Arc<[u8]>,
+        mood: Mood,
+        position: Duration,
+    ) -> Result<(), AudioError> {
         let decoder = Decoder::try_from(Cursor::new(bytes)).map_err(AudioError::Decode)?;
         self.sample_rate = decoder.sample_rate().get();
-        self.media_frames.store(0, Ordering::Release);
+        self.media_frames.store(
+            (position.as_secs_f64() * self.sample_rate as f64).round() as u64,
+            Ordering::Release,
+        );
         self.player.clear();
         self.player.append(VinylSource::new(
-            decoder,
+            decoder.skip_duration(position),
             mood,
             self.tap.clone(),
             self.media_frames.clone(),
@@ -300,6 +327,17 @@ mod tests {
         assert!(
             slowed_delta < Duration::from_millis(180),
             "transport position advanced {slowed_delta:?} while slowed to 20%"
+        );
+
+        audio.set_speed(1.0);
+        audio
+            .seek(Duration::from_secs(2), Mood::FeverDream)
+            .expect("the decoded source should support recreating the stream at a new position");
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            audio.position() >= Duration::from_secs(2),
+            "seek did not advance the reported transport: {:?}",
+            audio.position()
         );
     }
 }

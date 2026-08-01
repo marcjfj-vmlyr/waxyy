@@ -7,4 +7,6 @@ pub mod jamendo;
 pub mod kitty;
 pub mod loader;
 pub mod mood;
+pub mod preferences;
 pub mod scene;
+mod storage;

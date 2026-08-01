@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::jamendo::Track;
+use crate::storage::write_atomically;
 
 const TRACK_HISTORY_LIMIT: usize = 500;
 const ARTIST_COOLDOWN: usize = 12;
@@ -121,7 +122,7 @@ impl Discovery {
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join("\n");
-        if let Err(error) = fs::write(path, contents) {
+        if let Err(error) = write_atomically(path, &contents) {
             self.persistence_error = Some(format!("Discovery history: {error}"));
         }
     }
