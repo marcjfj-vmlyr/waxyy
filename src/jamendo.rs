@@ -189,7 +189,7 @@ impl Client {
         // Jamendo can occasionally return a successful but empty response for
         // a populated fuzzy-tag catalog. Retry the exact mood filter rather
         // than falling back to a generic tag shared by another mood.
-        for _ in 0..2 {
+        for _ in 0..TRANSIENT_ATTEMPTS {
             let tracks = self.tracks_for_tags(query, offset)?;
             if !tracks.is_empty() {
                 return Ok(tracks);
