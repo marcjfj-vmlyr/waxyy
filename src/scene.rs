@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use font8x8::{UnicodeFonts, BASIC_FONTS};
+use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage};
 
 use crate::{
@@ -9,6 +9,9 @@ use crate::{
 };
 
 const REFERENCE_BYTES: &[u8] = include_bytes!("../assets/reference.jpg");
+const GEIST_MONO_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/GeistMono-Regular.ttf");
+const GEIST_MONO_WORDMARK_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/GeistMono-BlackItalic.ttf");
 
 pub const WIDTH: u32 = 1196;
 pub const HEIGHT: u32 = 1200;
@@ -19,7 +22,6 @@ pub struct SceneData<'a> {
     pub artist: &'a str,
     pub bands: &'a [f32; BAND_COUNT],
     pub spin: f32,
-    pub needle_phase: f32,
     pub progress: f32,
     pub volume: f32,
     pub playing: bool,
@@ -47,15 +49,11 @@ impl SceneRenderer {
         let image = std::mem::take(&mut self.scratch);
         let mut c = Canvas { image };
 
-        draw_card_copy(&mut c, data, p);
-        draw_spectrum(&mut c, data.bands, data.spin, p);
-        draw_record_motion(
-            &mut c,
-            data.mood,
-            data.spin,
-            data.needle_phase,
-            data.progress,
-        );
+        draw_card_title(&mut c, data, p);
+        draw_spectrum(&mut c, data.bands, p);
+        clear_source_needle(&mut c, data.mood);
+        draw_record_frame(&mut c, data.mood, data.spin);
+        draw_needle_frame(&mut c, data.progress);
         draw_volume(&mut c, data.volume, p);
         draw_play_lamp(&mut c, data.playing, p);
         self.scratch = c.image;
@@ -118,267 +116,250 @@ fn recolor(image: &mut RgbaImage, p: Palette) {
     }
 }
 
-fn draw_card_copy(c: &mut Canvas, data: &SceneData<'_>, p: Palette) {
-    // The metadata and spectrum own this quiet panel; the illustrated card art
-    // formerly beneath the title would compete with both.
+fn draw_card_title(c: &mut Canvas, data: &SceneData<'_>, p: Palette) {
+    // Preserve the physical sleeve and its blue binding, but turn its entire
+    // printed face into negative space. The song title is the only card copy;
+    // the live waveform owns the open face below it.
     let paper = c.sample(478, 82);
-    c.rect(482, 91, 365, 390, paper);
-    c.text(data.mood.name(), 493, 108, 4, p.ink);
-    c.text("NOW SPINNING", 493, 147, 2, p.ink);
-    c.text(&display_text(data.song, 39), 493, 174, 1, dark(p.ink, 0.78));
-    c.text(
-        &display_text(data.artist, 39),
-        493,
-        190,
-        1,
-        dark(p.ink, 0.62),
+    c.rect(465, 41, 647, 569, paper);
+    // Continue the clean face behind the platter, but stop before the
+    // counterweight and pivot assembly that sit in front of the sleeve.
+    c.rect(465, 610, 435, 45, paper);
+    // The product mark is a heavy italic display face with a colored print
+    // shadow. Song metadata remains quiet and uses the exact Geist Mono family
+    // configured in Kitty.
+    let wordmark_shadow = TextStyle::new(wordmark_font(), 49.0, p.accent, 1.0);
+    let wordmark = TextStyle::new(wordmark_font(), 49.0, p.ink, 1.0);
+    let title = TextStyle::new(song_font(), 25.0, p.ink, 1.0);
+    let artist = TextStyle::new(song_font(), 16.0, p.ink, 0.62);
+    c.font_text("waxyy", 496.0, 64.0, wordmark_shadow);
+    c.font_text("waxyy", 491.0, 59.0, wordmark);
+    for (line, text) in display_text_lines(data.song, 37, 2).iter().enumerate() {
+        c.font_text(text, 493.0, 132.0 + line as f32 * 31.0, title);
+    }
+    // A record without an artist is only half a discovery experience. Keep
+    // this deliberately quieter than the title so it adds context without
+    // competing with the waveform.
+    c.font_text(
+        &display_text_lines(data.artist, 53, 1)[0],
+        493.0,
+        211.0,
+        artist,
     );
 }
 
-fn draw_spectrum(c: &mut Canvas, bands: &[f32; BANDS], spin: f32, p: Palette) {
-    // The visualizer fills the art area below the title and ends well above the
-    // tonearm's highest possible sweep.
-    let left = 493;
-    let baseline = 459;
-    let width = 342;
-    let gap = 3;
-    let bar_width = (width - gap * (BANDS as i32 - 1)) / BANDS as i32;
-    for (index, energy) in bands.iter().enumerate() {
-        let floor = 8.0 + ((spin * 1.7 + index as f32 * 0.83).sin() + 1.0) * 3.0;
-        let h = floor as i32 + (energy.clamp(0.0, 1.0) * 190.0) as i32;
-        let x = left + index as i32 * (bar_width + gap);
-        c.rect(
-            x,
-            baseline - h,
-            bar_width.max(3),
-            h,
-            if index % 7 == 0 { p.accent } else { p.ink },
-        );
+fn song_font() -> &'static FontRef<'static> {
+    static FONT: OnceLock<FontRef<'static>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        FontRef::try_from_slice(GEIST_MONO_REGULAR_BYTES)
+            .expect("the embedded Geist Mono Regular font must decode")
+    })
+}
+
+fn wordmark_font() -> &'static FontRef<'static> {
+    static FONT: OnceLock<FontRef<'static>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        FontRef::try_from_slice(GEIST_MONO_WORDMARK_BYTES)
+            .expect("the embedded Geist Mono Black Italic font must decode")
+    })
+}
+
+fn draw_spectrum(c: &mut Canvas, bands: &[f32; BANDS], p: Palette) {
+    // Resample the analyzed bands into one dense, gapless mirrored envelope:
+    // one x-column, one value, and one stable mood-gradient color.
+    const CENTER_Y: i32 = 365;
+    const MIN_HALF_HEIGHT: f32 = 6.0;
+    const MAX_HALF_HEIGHT: f32 = 146.0;
+    let column_count = (CARD_WAVE_RIGHT - CARD_WAVE_LEFT).round() as i32;
+    for column in 0..=column_count {
+        let t = column as f32 / column_count as f32;
+        let band_position = t * (BANDS - 1) as f32;
+        let band_index = band_position.floor() as usize;
+        let next_index = (band_index + 1).min(BANDS - 1);
+        let energy = lerp(
+            bands[band_index].clamp(0.0, 1.0),
+            bands[next_index].clamp(0.0, 1.0),
+            band_position.fract(),
+        )
+        .powf(0.68);
+        let half_height = lerp(MIN_HALF_HEIGHT, MAX_HALF_HEIGHT, energy).round() as i32;
+        let x = CARD_WAVE_LEFT.round() as i32 + column;
+        let color = waveform_color(p, t);
+        c.rect(x, CENTER_Y - half_height, 1, half_height * 2 + 1, color);
     }
 }
 
 const VINYL_CENTER: (f32, f32) = (489.0, 824.0);
 const VINYL_RADII: (f32, f32) = (424.0, 207.0);
+const CARD_WAVE_LEFT: f32 = 493.0;
+const CARD_WAVE_RIGHT: f32 = 1084.0;
 const LABEL_CENTER: (f32, f32) = (489.0, 811.0);
 const LABEL_RADII: (f32, f32) = (140.0, 70.0);
-const LABEL_SPIN_RADIUS: f32 = 0.82;
-const LABEL_ART_RADIUS: f32 = 0.76;
-const LABEL_ART_DILATION: i32 = 5;
-const LABEL_FRAME_COUNT: usize = 120;
+const LABEL_FIXED_RADIUS: f32 = 1.02;
+const RECORD_SPIN_RADIUS: f32 = 0.94;
+const RECORD_VISIBLE_TOP: u32 = 681;
+const RECORD_FRAME_COUNT: usize = 108;
 const NEEDLE_PIVOT: (f32, f32) = (958.0, 682.0);
-const NEEDLE_CROP: (u32, u32, u32, u32) = (520, 620, 500, 350);
-const NEEDLE_FRAME_COUNT: usize = 129;
-const NEEDLE_MIN_ANGLE: f32 = (-2.7_f32).to_radians();
-const NEEDLE_MAX_ANGLE: f32 = 2.7_f32.to_radians();
+const STYLUS_SOURCE: (f32, f32) = (575.0, 951.0);
+const NEEDLE_CROP: (u32, u32, u32, u32) = (500, 600, 540, 450);
+const NEEDLE_FRAME_COUNT: usize = 361;
+const NEEDLE_START_ANGLE: f32 = (-8.340_739_f32).to_radians();
+const NEEDLE_END_ANGLE: f32 = 6.743_22_f32.to_radians();
+const OUTER_GROOVE_RADIUS: f32 = 0.92;
+const INNER_GROOVE_RADIUS: f32 = 0.41;
 
-fn draw_record_motion(c: &mut Canvas, mood: Mood, spin: f32, needle_phase: f32, progress: f32) {
-    clear_source_needle(c, mood);
-    draw_label_frame(c, mood, spin);
-    draw_needle_frame(c, needle_phase, progress);
+fn vinyl_radius(x: f32, y: f32) -> f32 {
+    let normalized_x = (x - VINYL_CENTER.0) / VINYL_RADII.0;
+    let normalized_y = (y - VINYL_CENTER.1) / VINYL_RADII.1;
+    (normalized_x * normalized_x + normalized_y * normalized_y).sqrt()
 }
 
-struct LabelFrame {
-    source_indices: Box<[u32]>,
-}
-
-struct LabelFrames {
-    destinations: Box<[u32]>,
-    background_indices: Box<[u32]>,
-    frames: Box<[LabelFrame]>,
-}
-
-fn draw_label_frame(c: &mut Canvas, mood: Mood, phase: f32) {
-    let cache = label_frames();
+fn draw_record_frame(c: &mut Canvas, mood: Mood, phase: f32) {
     let normalized = phase.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
-    let frame_index = (normalized * LABEL_FRAME_COUNT as f32).round() as usize % LABEL_FRAME_COUNT;
-    let frame = &cache.frames[frame_index];
-    let source = mood_base(mood).as_raw();
-    let destination = c.image.as_mut();
+    let frame_index =
+        (normalized * RECORD_FRAME_COUNT as f32).round() as usize % RECORD_FRAME_COUNT;
+    let frame_phase = frame_index as f32 / RECORD_FRAME_COUNT as f32 * std::f32::consts::TAU;
+    let source = mood_base(mood);
 
-    // Restore the clean, stationary label before applying this pose. The
-    // background indices also point into the source art, so no flat fill or
-    // invented overlay color enters the frame.
-    for (&destination_index, &background_index) in cache
-        .destinations
-        .iter()
-        .zip(cache.background_indices.iter())
-    {
-        copy_pixel(destination, destination_index, source, background_index);
-    }
-
-    for (&destination_index, &source_index) in
-        cache.destinations.iter().zip(frame.source_indices.iter())
-    {
-        let source_x = source_index % WIDTH;
-        let source_y = source_index / WIDTH;
-        if label_decoration_pixel(source_x, source_y) {
-            copy_pixel(destination, destination_index, source, source_index);
-        }
+    // Nothing moves geometrically. Existing authored highlight shapes remain
+    // at their source coordinates while a broad exposure wave changes how
+    // strongly each one catches light.
+    for &index in record_shading_indices() {
+        let x = index % WIDTH;
+        let y = index / WIDTH;
+        let normalized_x = (x as f32 - LABEL_CENTER.0) / VINYL_RADII.0;
+        let normalized_y = (y as f32 - LABEL_CENTER.1) / VINYL_RADII.1;
+        let authored_angle = normalized_y.atan2(normalized_x);
+        let bounce = ((authored_angle - frame_phase).cos() * 0.5 + 0.5).powf(1.6);
+        let exposure = 0.82 + bounce * 0.36;
+        c.image
+            .put_pixel(x, y, expose_source_pixel(source.get_pixel(x, y), exposure));
     }
 }
 
-fn copy_pixel(destination: &mut [u8], destination_index: u32, source: &[u8], source_index: u32) {
-    let destination_index = destination_index as usize * 4;
-    let source_index = source_index as usize * 4;
-    destination[destination_index..destination_index + 4]
-        .copy_from_slice(&source[source_index..source_index + 4]);
+fn expose_source_pixel(source: &Rgba<u8>, exposure: f32) -> Rgba<u8> {
+    Rgba([
+        (source[0] as f32 * exposure).round().clamp(0.0, 255.0) as u8,
+        (source[1] as f32 * exposure).round().clamp(0.0, 255.0) as u8,
+        (source[2] as f32 * exposure).round().clamp(0.0, 255.0) as u8,
+        source[3],
+    ])
 }
 
-fn label_frames() -> &'static LabelFrames {
-    static FRAMES: OnceLock<LabelFrames> = OnceLock::new();
-    FRAMES.get_or_init(|| {
-        let left = (LABEL_CENTER.0 - LABEL_RADII.0) as u32;
-        let top = (LABEL_CENTER.1 - LABEL_RADII.1) as u32;
-        let width = (LABEL_RADII.0 * 2.0) as u32 + 1;
-        let height = (LABEL_RADII.1 * 2.0) as u32 + 1;
-        let destinations: Vec<u32> = (top..top + height)
+fn record_destinations() -> &'static [u32] {
+    static DESTINATIONS: OnceLock<Box<[u32]>> = OnceLock::new();
+    DESTINATIONS.get_or_init(|| {
+        let left = (VINYL_CENTER.0 - VINYL_RADII.0 * RECORD_SPIN_RADIUS) as u32;
+        let right = (VINYL_CENTER.0 + VINYL_RADII.0 * RECORD_SPIN_RADIUS) as u32;
+        let bottom = (VINYL_CENTER.1 + VINYL_RADII.1 * RECORD_SPIN_RADIUS) as u32;
+        (RECORD_VISIBLE_TOP..=bottom)
             .flat_map(|y| {
-                (left..left + width).filter_map(move |x| {
-                    (label_radius(x as f32, y as f32) <= LABEL_SPIN_RADIUS).then_some(y * WIDTH + x)
-                })
-            })
-            .collect();
-        let background_indices = destinations
-            .iter()
-            .map(|&destination| {
-                let x = destination % WIDTH;
-                let y = destination / WIDTH;
-                label_background_index(x, y)
+                (left..=right)
+                    .filter_map(move |x| record_annulus_pixel(x, y).then_some(y * WIDTH + x))
             })
             .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        let frames = (0..LABEL_FRAME_COUNT)
-            .map(|frame_index| {
-                let phase = frame_index as f32 / LABEL_FRAME_COUNT as f32 * std::f32::consts::TAU;
-                let (sin, cos) = phase.sin_cos();
-                let source_indices = destinations
-                    .iter()
-                    .map(|&destination| {
-                        let x = (destination % WIDTH) as f32;
-                        let y = (destination / WIDTH) as f32;
-                        let target_x = (x - LABEL_CENTER.0) / LABEL_RADII.0;
-                        let target_y = (y - LABEL_CENTER.1) / LABEL_RADII.1;
-                        let source_x = target_x * cos + target_y * sin;
-                        let source_y = -target_x * sin + target_y * cos;
-                        label_source_index(source_x, source_y)
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
-                LabelFrame { source_indices }
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        LabelFrames {
-            destinations: destinations.into_boxed_slice(),
-            background_indices,
-            frames,
-        }
+            .into_boxed_slice()
     })
 }
 
-fn label_source_index(normalized_x: f32, normalized_y: f32) -> u32 {
-    let radius = (normalized_x * normalized_x + normalized_y * normalized_y).sqrt();
-    let angle = normalized_y.atan2(normalized_x);
-
-    // The tonearm hides a small part of the label. Choose the nearest visible
-    // source point on the same label ring, never an opposite-side vinyl/deck
-    // donor that could stretch into a wedge.
-    for step in 0..=180 {
-        let offset = step as f32 * std::f32::consts::PI / 180.0;
-        for candidate_angle in [angle + offset, angle - offset] {
-            let x =
-                (LABEL_CENTER.0 + candidate_angle.cos() * radius * LABEL_RADII.0).round() as i32;
-            let y =
-                (LABEL_CENTER.1 + candidate_angle.sin() * radius * LABEL_RADII.1).round() as i32;
-            if x >= 0
-                && y >= 0
-                && x < WIDTH as i32
-                && y < HEIGHT as i32
-                && label_radius(x as f32, y as f32) <= LABEL_SPIN_RADIUS + 0.01
-                && !tonearm_source_shape(x as f32, y as f32)
-            {
-                return y as u32 * WIDTH + x as u32;
-            }
-        }
-    }
-
-    unreachable!("no visible source pixel exists on label ring {radius}")
+fn record_surface_pixel(x: u32, y: u32) -> bool {
+    y >= RECORD_VISIBLE_TOP && vinyl_radius(x as f32, y as f32) <= RECORD_SPIN_RADIUS
 }
 
-fn label_background_index(x: u32, y: u32) -> u32 {
-    if !label_decoration_pixel(x, y) {
-        return y * WIDTH + x;
-    }
-
-    for distance in 1..=100_i32 {
-        for (sample_x, sample_y) in [
-            (x as i32 - distance, y as i32),
-            (x as i32 + distance, y as i32),
-            (x as i32, y as i32 - distance),
-            (x as i32, y as i32 + distance),
-        ] {
-            if sample_x >= 0
-                && sample_y >= 0
-                && sample_x < WIDTH as i32
-                && sample_y < HEIGHT as i32
-                && label_radius(sample_x as f32, sample_y as f32) <= LABEL_SPIN_RADIUS
-                && !label_decoration_pixel(sample_x as u32, sample_y as u32)
-                && !tonearm_source_shape(sample_x as f32, sample_y as f32)
-            {
-                return sample_y as u32 * WIDTH + sample_x as u32;
-            }
-        }
-    }
-
-    unreachable!("no clean source background exists for label pixel ({x}, {y})")
+/// Returns whether a design-space pointer lands on the playable vinyl rather
+/// than the deck. The UI uses this as an intentionally forgiving play/pause
+/// target, so the familiar physical object doubles as a control.
+pub fn record_at_design_position(x: f32, y: f32) -> bool {
+    y >= RECORD_VISIBLE_TOP as f32 && vinyl_radius(x, y) <= RECORD_SPIN_RADIUS
 }
 
-fn label_decoration_pixel(x: u32, y: u32) -> bool {
-    label_decoration_mask()[(y * WIDTH + x) as usize]
+fn record_annulus_pixel(x: u32, y: u32) -> bool {
+    record_surface_pixel(x, y) && label_radius(x as f32, y as f32) > LABEL_FIXED_RADIUS
 }
 
-fn label_decoration_mask() -> &'static [bool] {
+fn record_shading_indices() -> &'static [u32] {
+    static INDICES: OnceLock<Box<[u32]>> = OnceLock::new();
+    INDICES.get_or_init(|| {
+        record_shading_mask()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &selected)| selected.then_some(index as u32))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
+}
+
+fn record_shading_mask() -> &'static [bool] {
     static MASK: OnceLock<Box<[bool]>> = OnceLock::new();
     MASK.get_or_init(|| {
-        let mut mask = vec![false; (WIDTH * HEIGHT) as usize];
-        let left = (LABEL_CENTER.0 - LABEL_RADII.0) as i32;
-        let right = (LABEL_CENTER.0 + LABEL_RADII.0) as i32;
-        let top = (LABEL_CENTER.1 - LABEL_RADII.1) as i32;
-        let bottom = (LABEL_CENTER.1 + LABEL_RADII.1) as i32;
+        let mut candidates = vec![false; (WIDTH * HEIGHT) as usize];
+        for &index in record_destinations() {
+            let x = index % WIDTH;
+            let y = index / WIDTH;
+            if tonearm_source_shape(x as f32, y as f32) {
+                continue;
+            }
+            let pixel = reference().get_pixel(x, y);
+            let luma = (pixel[0] as u16 * 3 + pixel[1] as u16 * 6 + pixel[2] as u16) / 10;
+            candidates[index as usize] = luma >= 158;
+        }
 
-        for y in top..=bottom {
-            for x in left..=right {
-                if label_radius(x as f32, y as f32) > LABEL_ART_RADIUS {
-                    continue;
+        // Keep only compact authored highlights and scuffs. Large connected
+        // light fields belong to neighboring hardware and remain untouched.
+        let mut visited = vec![false; candidates.len()];
+        let mut selected = vec![false; candidates.len()];
+        for &start in record_destinations() {
+            if !candidates[start as usize] || visited[start as usize] {
+                continue;
+            }
+            let mut stack = vec![start];
+            let mut component = Vec::new();
+            visited[start as usize] = true;
+            while let Some(index) = stack.pop() {
+                component.push(index);
+                let x = index % WIDTH;
+                let y = index / WIDTH;
+                for (next_x, next_y) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if next_x >= WIDTH || next_y >= HEIGHT {
+                        continue;
+                    }
+                    let next = next_y * WIDTH + next_x;
+                    if candidates[next as usize] && !visited[next as usize] {
+                        visited[next as usize] = true;
+                        stack.push(next);
+                    }
                 }
-                let pixel = reference().get_pixel(x as u32, y as u32);
-                let luma = (pixel[0] as u16 * 3 + pixel[1] as u16 * 6 + pixel[2] as u16) / 10;
-                if luma >= 180 {
-                    continue;
-                }
-                for dy in -LABEL_ART_DILATION..=LABEL_ART_DILATION {
-                    for dx in -LABEL_ART_DILATION..=LABEL_ART_DILATION {
-                        if dx * dx + dy * dy > LABEL_ART_DILATION * LABEL_ART_DILATION {
-                            continue;
-                        }
-                        let mask_x = x + dx;
-                        let mask_y = y + dy;
-                        if mask_x >= 0
-                            && mask_y >= 0
-                            && mask_x < WIDTH as i32
-                            && mask_y < HEIGHT as i32
-                            && label_radius(mask_x as f32, mask_y as f32) <= LABEL_SPIN_RADIUS
-                        {
-                            mask[(mask_y as u32 * WIDTH + mask_x as u32) as usize] = true;
+            }
+            if (4..=1_100).contains(&component.len()) {
+                for index in component {
+                    let x = index % WIDTH;
+                    let y = index / WIDTH;
+                    for offset_y in -1..=1 {
+                        for offset_x in -1..=1 {
+                            let selected_x = x as i32 + offset_x;
+                            let selected_y = y as i32 + offset_y;
+                            if selected_x >= 0
+                                && selected_y >= 0
+                                && selected_x < WIDTH as i32
+                                && selected_y < HEIGHT as i32
+                                && record_annulus_pixel(selected_x as u32, selected_y as u32)
+                                && !tonearm_source_shape(selected_x as f32, selected_y as f32)
+                            {
+                                selected
+                                    [(selected_y as u32 * WIDTH + selected_x as u32) as usize] =
+                                    true;
+                            }
                         }
                     }
                 }
             }
         }
-
-        mask.into_boxed_slice()
+        selected.into_boxed_slice()
     })
 }
 
@@ -386,6 +367,13 @@ fn label_radius(x: f32, y: f32) -> f32 {
     let normalized_x = (x - LABEL_CENTER.0) / LABEL_RADII.0;
     let normalized_y = (y - LABEL_CENTER.1) / LABEL_RADII.1;
     (normalized_x * normalized_x + normalized_y * normalized_y).sqrt()
+}
+
+fn waveform_color(p: Palette, normalized_x: f32) -> Rgb {
+    let position = normalized_x.clamp(0.0, 1.0) * (p.grooves.len() - 1) as f32;
+    let left = position.floor() as usize;
+    let right = (left + 1).min(p.grooves.len() - 1);
+    blend(p.grooves[left], p.grooves[right], position.fract())
 }
 
 fn clear_source_needle(c: &mut Canvas, mood: Mood) {
@@ -469,15 +457,9 @@ struct NeedlePixel {
     color: Rgba<u8>,
 }
 
-fn draw_needle_frame(c: &mut Canvas, phase: f32, progress: f32) {
-    let travel = lerp(
-        (-2.0_f32).to_radians(),
-        2.0_f32.to_radians(),
-        progress.clamp(0.0, 1.0),
-    );
-    let suspension = phase.sin() * 0.45_f32.to_radians();
-    let angle = (travel + suspension).clamp(NEEDLE_MIN_ANGLE, NEEDLE_MAX_ANGLE);
-    let normalized = (angle - NEEDLE_MIN_ANGLE) / (NEEDLE_MAX_ANGLE - NEEDLE_MIN_ANGLE);
+fn draw_needle_frame(c: &mut Canvas, progress: f32) {
+    let angle = needle_angle(progress);
+    let normalized = (angle - NEEDLE_START_ANGLE) / (NEEDLE_END_ANGLE - NEEDLE_START_ANGLE);
     let index = (normalized * (NEEDLE_FRAME_COUNT - 1) as f32).round() as usize;
     let frame = &needle_frames()[index.min(NEEDLE_FRAME_COUNT - 1)];
     for pixel in &frame.pixels {
@@ -495,7 +477,7 @@ fn needle_frames() -> &'static [NeedleFrame] {
         (0..NEEDLE_FRAME_COUNT)
             .map(|index| {
                 let amount = index as f32 / (NEEDLE_FRAME_COUNT - 1) as f32;
-                let angle = lerp(NEEDLE_MIN_ANGLE, NEEDLE_MAX_ANGLE, amount);
+                let angle = lerp(NEEDLE_START_ANGLE, NEEDLE_END_ANGLE, amount);
                 NeedleFrame {
                     pixels: render_needle_sprite(angle),
                 }
@@ -533,36 +515,102 @@ fn render_needle_sprite(angle: f32) -> Box<[NeedlePixel]> {
     pixels.into_boxed_slice()
 }
 
-fn draw_volume(c: &mut Canvas, volume: f32, p: Palette) {
-    // Keep every original stepped mark intact. One diamond identifies the
-    // current level without replacing the artwork with new bars.
-    const TICKS: [(i32, i32, i32); 9] = [
-        (1096, 992, 30),
-        (1092, 981, 34),
-        (1088, 970, 38),
-        (1084, 959, 42),
-        (1080, 948, 46),
-        (1076, 937, 50),
-        (1072, 926, 54),
-        (1068, 915, 58),
-        (1064, 904, 62),
-    ];
-    let level = (volume.clamp(0.0, 1.0) * (TICKS.len() - 1) as f32).round() as usize;
-    let (x, y, _width) = TICKS[level];
-    let color = p.grooves[level % p.grooves.len()];
-    for dy in 0_i32..5 {
-        for dx in 0_i32..5 {
-            if (dx - 2).abs() + (dy - 2).abs() > 2 {
-                continue;
-            }
-            let marker_x = x - 10 + dx;
-            let marker_y = y + dy;
-            let pixel = c.image.get_pixel(marker_x as u32, marker_y as u32);
-            let luma = (pixel[0] as u16 * 3 + pixel[1] as u16 * 6 + pixel[2] as u16) / 10;
-            if luma >= 90 {
-                c.dot(marker_x, marker_y, color);
-            }
+fn needle_angle(progress: f32) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.0 {
+        return NEEDLE_START_ANGLE;
+    }
+    if progress >= 1.0 {
+        return NEEDLE_END_ANGLE;
+    }
+
+    // Groove pitch is effectively constant, so the stylus moves inward by
+    // radius rather than by tonearm angle. Solve the arm angle that places the
+    // stylus on the linearly advancing groove for this exact song progress.
+    let target_radius = lerp(OUTER_GROOVE_RADIUS, INNER_GROOVE_RADIUS, progress);
+    let mut outer_angle = NEEDLE_START_ANGLE;
+    let mut inner_angle = NEEDLE_END_ANGLE;
+    for _ in 0..16 {
+        let middle = (outer_angle + inner_angle) * 0.5;
+        if stylus_vinyl_radius(middle) > target_radius {
+            outer_angle = middle;
+        } else {
+            inner_angle = middle;
         }
+    }
+    (outer_angle + inner_angle) * 0.5
+}
+
+fn stylus_vinyl_radius(angle: f32) -> f32 {
+    let (x, y) = rotate_from_pivot(STYLUS_SOURCE, angle);
+    vinyl_radius(x, y)
+}
+
+fn rotate_from_pivot(point: (f32, f32), angle: f32) -> (f32, f32) {
+    let (sin, cos) = angle.sin_cos();
+    let x = point.0 - NEEDLE_PIVOT.0;
+    let y = point.1 - NEEDLE_PIVOT.1;
+    (
+        NEEDLE_PIVOT.0 + x * cos - y * sin,
+        NEEDLE_PIVOT.1 + x * sin + y * cos,
+    )
+}
+
+pub const VOLUME_TICKS: [(i32, i32, i32); 9] = [
+    (1094, 984, 30),
+    (1090, 976, 34),
+    (1086, 968, 38),
+    (1082, 960, 42),
+    (1078, 952, 46),
+    (1074, 944, 50),
+    (1070, 936, 54),
+    (1066, 928, 58),
+    (1062, 920, 62),
+];
+
+pub fn volume_level(volume: f32) -> usize {
+    (volume.clamp(0.0, 1.0) * (VOLUME_TICKS.len() - 1) as f32).round() as usize
+}
+
+pub fn volume_for_level(level: usize) -> f32 {
+    level.min(VOLUME_TICKS.len() - 1) as f32 / (VOLUME_TICKS.len() - 1) as f32
+}
+
+pub fn volume_at_design_position(x: f32, y: f32) -> Option<f32> {
+    ((1058.0..=1134.0).contains(&x) && (916.0..=992.0).contains(&y))
+        .then(|| volume_at_design_y(y))
+        .flatten()
+}
+
+pub fn volume_at_design_y(y: f32) -> Option<f32> {
+    if !(916.0..=992.0).contains(&y) {
+        return None;
+    }
+    let level = VOLUME_TICKS
+        .iter()
+        .enumerate()
+        .min_by(|(_, left), (_, right)| {
+            (y - (left.1 as f32 + 2.5))
+                .abs()
+                .total_cmp(&(y - (right.1 as f32 + 2.5)).abs())
+        })
+        .map(|(index, _)| index)?;
+    Some(volume_for_level(level))
+}
+
+fn draw_volume(c: &mut Canvas, volume: f32, p: Palette) {
+    // The nine existing stair-step marks are the control itself. Filled steps
+    // are audible levels, and the same coordinates are used for mouse input.
+    let level = volume_level(volume);
+    let board = c.sample(1045, 960);
+    c.rect(1058, 904, 76, 96, board);
+    for (index, &(x, y, width)) in VOLUME_TICKS.iter().enumerate() {
+        let color = if index <= level {
+            p.grooves[index % p.grooves.len()]
+        } else {
+            dark(p.ink, 0.72)
+        };
+        c.rect(x, y, width, 4, color);
     }
 }
 
@@ -573,6 +621,25 @@ fn draw_play_lamp(c: &mut Canvas, playing: bool, p: Palette) {
 
 struct Canvas {
     image: RgbaImage,
+}
+
+#[derive(Clone, Copy)]
+struct TextStyle<'a> {
+    font: &'a FontRef<'static>,
+    size: f32,
+    color: Rgb,
+    opacity: f32,
+}
+
+impl<'a> TextStyle<'a> {
+    const fn new(font: &'a FontRef<'static>, size: f32, color: Rgb, opacity: f32) -> Self {
+        Self {
+            font,
+            size,
+            color,
+            opacity,
+        }
+    }
 }
 
 impl Canvas {
@@ -587,6 +654,15 @@ impl Canvas {
         }
     }
 
+    fn blend_dot(&mut self, x: i32, y: i32, color: Rgb, opacity: f32) {
+        if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 {
+            return;
+        }
+        let background = self.image.get_pixel(x as u32, y as u32);
+        let background = Rgb(background[0], background[1], background[2]);
+        self.dot(x, y, blend(background, color, opacity));
+    }
+
     fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
         for yy in y.max(0)..(y + h).min(HEIGHT as i32) {
             for xx in x.max(0)..(x + w).min(WIDTH as i32) {
@@ -595,25 +671,30 @@ impl Canvas {
         }
     }
 
-    fn text(&mut self, text: &str, x: i32, y: i32, scale: i32, color: Rgb) {
-        let mut cursor = x;
+    fn font_text(&mut self, text: &str, x: f32, y: f32, style: TextStyle<'_>) {
+        let scale = PxScale::from(style.size);
+        let scaled_font = style.font.as_scaled(scale);
+        let mut cursor = point(x, y + scaled_font.ascent());
+        let mut previous = None;
         for ch in text.chars() {
-            if let Some(glyph) = BASIC_FONTS.get(ch) {
-                for (row, bits) in glyph.iter().enumerate() {
-                    for col in 0..8 {
-                        if bits & (1 << col) != 0 {
-                            self.rect(
-                                cursor + col * scale,
-                                y + row as i32 * scale,
-                                scale,
-                                scale,
-                                color,
-                            );
-                        }
-                    }
-                }
+            let glyph_id = style.font.glyph_id(ch);
+            if let Some(previous_id) = previous {
+                cursor.x += scaled_font.kern(previous_id, glyph_id);
             }
-            cursor += 9 * scale;
+            let glyph = glyph_id.with_scale_and_position(scale, cursor);
+            if let Some(outlined) = style.font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|glyph_x, glyph_y, coverage| {
+                    self.blend_dot(
+                        bounds.min.x.floor() as i32 + glyph_x as i32,
+                        bounds.min.y.floor() as i32 + glyph_y as i32,
+                        style.color,
+                        coverage * style.opacity,
+                    );
+                });
+            }
+            cursor.x += scaled_font.h_advance(glyph_id);
+            previous = Some(glyph_id);
         }
     }
 }
@@ -660,6 +741,16 @@ fn tonearm_source_shape(x: f32, y: f32) -> bool {
             ) <= 14.0
         })
         || headshell_shape(x, y)
+        || point_in_polygon(
+            x,
+            y,
+            &[
+                (567.0, 940.0),
+                (585.0, 940.0),
+                (584.0, 958.0),
+                (569.0, 958.0),
+            ],
+        )
 }
 
 fn headshell_shape(x: f32, y: f32) -> bool {
@@ -718,18 +809,31 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
-fn display_text(value: &str, max: usize) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii() {
-                ch.to_ascii_uppercase()
-            } else {
-                '?'
-            }
-        })
-        .take(max)
-        .collect()
+fn display_text_lines(value: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let normalized = value.trim();
+    let mut lines = Vec::with_capacity(max_lines);
+    let mut current = String::new();
+    for word in normalized.split_whitespace() {
+        if lines.len() == max_lines {
+            break;
+        }
+        if current.is_empty() {
+            current.extend(word.chars().take(width));
+        } else if current.chars().count() + 1 + word.chars().count() <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.extend(word.chars().take(width));
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push("FINDING A RECORD...".to_owned());
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -738,8 +842,12 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        label_frames, label_radius, needle_clean_plate, needle_frames, reference, render_scene,
-        tonearm_source_shape, SceneData, HEIGHT, LABEL_SPIN_RADIUS, WIDTH,
+        draw_record_frame, label_radius, mood_base, needle_angle, needle_clean_plate,
+        needle_frames, record_annulus_pixel, record_at_design_position, record_destinations,
+        record_shading_indices, record_shading_mask, reference, render_scene, stylus_vinyl_radius,
+        tonearm_source_shape, volume_at_design_position, volume_for_level, volume_level,
+        waveform_color, Canvas, SceneData, HEIGHT, INNER_GROOVE_RADIUS, LABEL_FIXED_RADIUS,
+        OUTER_GROOVE_RADIUS, VOLUME_TICKS, WIDTH,
     };
 
     fn test_frame(mood: Mood) -> image::RgbaImage {
@@ -750,7 +858,6 @@ mod tests {
             artist: "artist",
             bands: &bands,
             spin: 1.25,
-            needle_phase: 1.25,
             progress: 0.6,
             volume: 0.5,
             playing: true,
@@ -784,93 +891,128 @@ mod tests {
     }
 
     #[test]
-    fn volume_annotation_preserves_the_original_board_marks() {
-        let bands = [0.0; BAND_COUNT];
-        let frame = render_scene(SceneData {
-            mood: Mood::Calm,
-            song: "song",
-            artist: "artist",
-            bands: &bands,
-            spin: 0.0,
-            needle_phase: 0.0,
-            progress: 0.5,
-            volume: 1.0,
-            playing: true,
-        });
-        let source = reference();
-        let preserved = (1060..1132)
-            .flat_map(|x| (900..1002).map(move |y| (x, y)))
-            .filter(|&(x, y)| {
-                let pixel = source.get_pixel(x, y);
-                let luma = (pixel[0] as u16 * 3 + pixel[1] as u16 * 6 + pixel[2] as u16) / 10;
-                luma < 90
-            })
-            .all(|(x, y)| frame.get_pixel(x, y) == source.get_pixel(x, y));
-        assert!(preserved, "volume drawing replaced original board pixels");
-    }
-
-    #[test]
-    fn center_label_decoration_advances_across_a_quarter_turn() {
-        let bands = [0.0; BAND_COUNT];
-        let frame = |spin| {
-            render_scene(SceneData {
-                mood: Mood::Calm,
-                song: "song",
-                artist: "artist",
-                bands: &bands,
-                spin,
-                needle_phase: 0.0,
-                progress: 0.5,
-                volume: 0.5,
-                playing: true,
-            })
-        };
-        let before = frame(0.0);
-        let after = frame(std::f32::consts::FRAC_PI_2);
-        let changes = (350..=628)
-            .flat_map(|x| (742..=880).map(move |y| (x, y)))
-            .filter(|&(x, y)| before.get_pixel(x, y) != after.get_pixel(x, y))
+    fn card_face_contains_only_the_brand_song_title_and_waveform() {
+        let frame = test_frame(Mood::Calm);
+        let paper = frame.get_pixel(478, 82);
+        let waveform_pixels = (493..1085)
+            .flat_map(|x| (196..533).map(move |y| (x, y)))
+            .filter(|&(x, y)| frame.get_pixel(x, y) != paper)
             .count();
-        assert!(changes > 2_000, "only {changes} center-label pixels moved");
-    }
-
-    #[test]
-    fn cached_label_frames_point_only_to_exact_source_art_pixels() {
-        let cache = label_frames();
-        let source_size = WIDTH * HEIGHT;
-        assert_eq!(cache.frames.len(), 120);
-        assert!(cache.destinations.len() > 15_000);
-        for (index, frame) in cache.frames.iter().enumerate() {
-            assert_eq!(frame.source_indices.len(), cache.destinations.len());
-            assert!(
-                frame.source_indices.iter().all(|&source_index| {
-                    source_index < source_size
-                        && label_radius(
-                            (source_index % WIDTH) as f32,
-                            (source_index / WIDTH) as f32,
-                        ) <= LABEL_SPIN_RADIUS + 0.01
-                }),
-                "label frame {index} points outside the source label"
-            );
-        }
-        assert!(cache
-            .background_indices
-            .iter()
-            .all(|&source_index| source_index < source_size));
         assert!(
-            cache.frames[0]
-                .source_indices
-                .iter()
-                .zip(&cache.frames[1].source_indices)
-                .filter(|(left, right)| left != right)
-                .count()
-                > 15_000,
-            "adjacent cached label frames reuse stationary source coordinates"
+            waveform_pixels > 8_000,
+            "waveform does not visibly fill the card"
+        );
+        assert!(
+            (600..1080)
+                .flat_map(|x| (550..600).map(move |y| (x, y)))
+                .all(|(x, y)| frame.get_pixel(x, y) == paper),
+            "printed card illustration remains below the waveform"
         );
     }
 
     #[test]
-    fn needle_pixels_visibly_displace_during_playback_motion() {
+    fn card_uses_a_stylized_waxyy_mark_and_antialiased_terminal_font_title() {
+        let frame = test_frame(Mood::Calm);
+        let paper = frame.get_pixel(478, 82);
+        let wordmark_pixels = (487..650)
+            .flat_map(|x| (55..112).map(move |y| (x, y)))
+            .filter(|&(x, y)| frame.get_pixel(x, y) != paper)
+            .count();
+        assert!(
+            wordmark_pixels > 1_000,
+            "stylized WAXYY mark is not visible"
+        );
+
+        let song_pixels: Vec<_> = (490..900)
+            .flat_map(|x| (128..190).map(move |y| (x, y)))
+            .map(|(x, y)| frame.get_pixel(x, y))
+            .filter(|pixel| pixel != &paper)
+            .collect();
+        assert!(song_pixels.len() > 200, "Geist Mono song title is missing");
+        assert!(
+            song_pixels
+                .iter()
+                .any(|pixel| pixel[0] > 34 && pixel[0] < paper[0]),
+            "song title has no antialiased Geist Mono edge pixels"
+        );
+    }
+
+    #[test]
+    fn audio_bands_strongly_animate_only_the_back_card() {
+        let silent = [0.0; BAND_COUNT];
+        let loud = [1.0; BAND_COUNT];
+        let frame = |bands| {
+            render_scene(SceneData {
+                mood: Mood::Calm,
+                song: "song",
+                artist: "artist",
+                bands,
+                spin: 0.75,
+                progress: 0.5,
+                volume: 0.5,
+                playing: true,
+            })
+        };
+        let silent_frame = frame(&silent);
+        let loud_frame = frame(&loud);
+        let card_changes = (493..1085)
+            .flat_map(|x| (196..533).map(move |y| (x, y)))
+            .filter(|&(x, y)| silent_frame.get_pixel(x, y) != loud_frame.get_pixel(x, y))
+            .count();
+        assert!(
+            card_changes > 25_000,
+            "full energy changes only {card_changes} card pixels"
+        );
+        assert!(
+            (59..=919)
+                .flat_map(|x| (681..=1035).map(move |y| (x, y)))
+                .all(|(x, y)| silent_frame.get_pixel(x, y) == loud_frame.get_pixel(x, y)),
+            "waveform leaked from the back card onto the record"
+        );
+    }
+
+    #[test]
+    fn stepped_level_is_the_visible_and_interactive_volume_control() {
+        let bands = [0.0; BAND_COUNT];
+        let frame_at = |volume| {
+            render_scene(SceneData {
+                mood: Mood::Calm,
+                song: "song",
+                artist: "artist",
+                bands: &bands,
+                spin: 0.0,
+                progress: 0.5,
+                volume,
+                playing: true,
+            })
+        };
+        let muted = frame_at(0.0);
+        let loud = frame_at(1.0);
+        let level_changes = (1060..1132)
+            .flat_map(|x| (916..992).map(move |y| (x, y)))
+            .filter(|&(x, y)| muted.get_pixel(x, y) != loud.get_pixel(x, y))
+            .count();
+        assert!(
+            level_changes > 900,
+            "higher volume does not fill the physical level"
+        );
+        assert_eq!(volume_at_design_position(1100.0, 986.0), Some(0.0));
+        assert_eq!(volume_at_design_position(1100.0, 922.0), Some(1.0));
+        for level in 0..VOLUME_TICKS.len() {
+            assert_eq!(volume_level(volume_for_level(level)), level);
+        }
+    }
+
+    #[test]
+    fn vinyl_is_a_generous_play_pause_target_without_including_the_deck() {
+        assert!(record_at_design_position(489.0, 824.0));
+        assert!(record_at_design_position(489.0, 690.0));
+        assert!(!record_at_design_position(958.0, 682.0));
+        assert!(!record_at_design_position(1100.0, 900.0));
+    }
+
+    #[test]
+    fn authored_record_shading_bounces_across_a_quarter_turn() {
         let bands = [0.0; BAND_COUNT];
         let frame = |spin| {
             render_scene(SceneData {
@@ -879,7 +1021,6 @@ mod tests {
                 artist: "artist",
                 bands: &bands,
                 spin,
-                needle_phase: spin,
                 progress: 0.5,
                 volume: 0.5,
                 playing: true,
@@ -887,14 +1028,136 @@ mod tests {
         };
         let before = frame(0.0);
         let after = frame(std::f32::consts::FRAC_PI_2);
-        let changed = (535..990)
-            .flat_map(|x| (640..960).map(move |y| (x, y)))
+        let changes = (90..=888)
+            .flat_map(|x| (681..=1018).map(move |y| (x, y)))
+            .filter(|&(x, y)| before.get_pixel(x, y) != after.get_pixel(x, y))
+            .count();
+        assert!(
+            changes > 1_000,
+            "only {changes} authored shading pixels changed exposure"
+        );
+    }
+
+    #[test]
+    fn reported_regression_spin_bounces_authored_shading_without_moving_art() {
+        let frame = |phase| {
+            let mut canvas = Canvas {
+                image: mood_base(Mood::Calm).clone(),
+            };
+            draw_record_frame(&mut canvas, Mood::Calm, phase);
+            canvas.image
+        };
+        let before = frame(0.0);
+        let after = frame(std::f32::consts::FRAC_PI_2);
+        let label_changes = (350..=628)
+            .flat_map(|x| (741..=881).map(move |y| (x, y)))
             .filter(|&(x, y)| {
-                tonearm_source_shape(x as f32, y as f32)
+                label_radius(x as f32, y as f32) <= LABEL_FIXED_RADIUS
                     && before.get_pixel(x, y) != after.get_pixel(x, y)
             })
             .count();
-        assert!(changed > 500, "needle remains visually stationary");
+        assert_eq!(
+            label_changes, 0,
+            "the source artwork itself rotated instead of keeping the disc fixed"
+        );
+
+        let shading_changes = record_destinations()
+            .iter()
+            .filter(|&&index| {
+                let x = index % WIDTH;
+                let y = index / WIDTH;
+                before.get_pixel(x, y) != after.get_pixel(x, y)
+            })
+            .count();
+        assert!(
+            shading_changes > 1_000,
+            "authored record shading did not bounce with platter phase"
+        );
+    }
+
+    #[test]
+    fn authored_vinyl_shading_mask_never_leaves_the_source_record() {
+        let shading = record_shading_indices();
+        assert!(
+            (1_000..20_000).contains(&shading.len()),
+            "source shading mask contains {} pixels",
+            shading.len()
+        );
+        for &index in shading {
+            assert!(index < WIDTH * HEIGHT);
+            assert!(record_shading_mask()[index as usize]);
+            let x = index % WIDTH;
+            let y = index / WIDTH;
+            assert!(record_annulus_pixel(x, y));
+            assert!(!tonearm_source_shape(x as f32, y as f32));
+        }
+    }
+
+    #[test]
+    fn tonearm_visibly_sweeps_with_song_progress() {
+        let bands = [0.0; BAND_COUNT];
+        let frame = |progress| {
+            render_scene(SceneData {
+                mood: Mood::Calm,
+                song: "song",
+                artist: "artist",
+                bands: &bands,
+                spin: 0.0,
+                progress,
+                volume: 0.5,
+                playing: true,
+            })
+        };
+        let before = frame(0.0);
+        let after = frame(1.0);
+        let changed = (500..1040)
+            .flat_map(|x| (600..1050).map(move |y| (x, y)))
+            .filter(|&(x, y)| before.get_pixel(x, y) != after.get_pixel(x, y))
+            .count();
+        assert!(changed > 10_000, "tonearm remains visually stationary");
+    }
+
+    #[test]
+    fn stylus_starts_on_the_run_in_and_advances_linearly_to_the_inner_groove() {
+        let mut previous = f32::INFINITY;
+        for step in 0..=20 {
+            let progress = step as f32 / 20.0;
+            let radius = stylus_vinyl_radius(needle_angle(progress));
+            let expected = super::lerp(OUTER_GROOVE_RADIUS, INNER_GROOVE_RADIUS, progress);
+            assert!(
+                (radius - expected).abs() < 0.001,
+                "progress {progress} placed stylus at radius {radius}, expected {expected}"
+            );
+            assert!(
+                radius <= previous,
+                "stylus moved outward at progress {progress}"
+            );
+            previous = radius;
+        }
+    }
+
+    #[test]
+    fn waveform_palette_has_a_broad_harmonious_color_mix() {
+        let palettes = Mood::ALL.map(|mood| {
+            (0..12)
+                .map(|index| {
+                    let color = waveform_color(mood.palette(), index as f32 / 11.0);
+                    (color.0, color.1, color.2)
+                })
+                .collect::<HashSet<_>>()
+        });
+        assert!(palettes.iter().all(|colors| colors.len() == 12));
+        for left in 0..palettes.len() {
+            for right in left + 1..palettes.len() {
+                assert_ne!(
+                    palettes[left],
+                    palettes[right],
+                    "{} and {} use the same waveform colors",
+                    Mood::ALL[left].name(),
+                    Mood::ALL[right].name()
+                );
+            }
+        }
     }
 
     #[test]

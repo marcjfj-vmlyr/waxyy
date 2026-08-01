@@ -1,5 +1,8 @@
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc, Condvar, Mutex,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -60,10 +63,65 @@ impl LoadEvent {
 }
 
 pub struct Loader {
-    mood_tx: Option<SyncSender<LoadRequest>>,
+    mood_requests: Option<Arc<MoodRequests>>,
     track_tx: Option<SyncSender<LoadRequest>>,
     event_rx: Receiver<LoadEvent>,
     workers: Vec<JoinHandle<()>>,
+}
+
+struct MoodRequests {
+    state: Mutex<MoodRequestState>,
+    ready: Condvar,
+}
+
+struct MoodRequestState {
+    latest: Option<LoadRequest>,
+    stopped: bool,
+}
+
+const MOOD_WORKER_COUNT: usize = 2;
+
+impl MoodRequests {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MoodRequestState {
+                latest: None,
+                stopped: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn submit(&self, request: LoadRequest) -> Result<(), SubmitError> {
+        let mut state = self.state.lock().expect("mood request lock poisoned");
+        if state.stopped {
+            return Err(SubmitError::Stopped);
+        }
+        state.latest = Some(request);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn receive(&self) -> Option<LoadRequest> {
+        let mut state = self.state.lock().expect("mood request lock poisoned");
+        while state.latest.is_none() && !state.stopped {
+            state = self
+                .ready
+                .wait(state)
+                .expect("mood request lock poisoned while waiting");
+        }
+        if state.stopped {
+            return None;
+        }
+        state.latest.take()
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().expect("mood request lock poisoned");
+        state.latest = None;
+        state.stopped = true;
+        self.ready.notify_all();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,16 +135,24 @@ impl Loader {
         // Catalog/current-track work and speculative next-track downloads use
         // independent bounded lanes. A slow prefetch must never hold a mood
         // change behind an obsolete full-file download.
-        let (mood_tx, mood_rx) = mpsc::sync_channel(1);
+        let mood_requests = Arc::new(MoodRequests::new());
         let (track_tx, track_rx) = mpsc::sync_channel(1);
         let (event_tx, event_rx) = mpsc::sync_channel(4);
-        let mood_events = event_tx.clone();
-        let workers = vec![
-            thread::spawn(move || worker(mood_rx, mood_events)),
-            thread::spawn(move || worker(track_rx, event_tx)),
-        ];
+        // A catalog request also downloads its first stream. Keeping two
+        // latest-wins workers means selecting another mood (or pressing retry)
+        // is responsive even while an obsolete request is stuck in a network
+        // timeout. The shared request slot keeps the work bounded.
+        let mut workers = Vec::with_capacity(MOOD_WORKER_COUNT + 1);
+        for _ in 0..MOOD_WORKER_COUNT {
+            let mood_events = event_tx.clone();
+            let worker_mood_requests = Arc::clone(&mood_requests);
+            workers.push(thread::spawn(move || {
+                mood_worker(worker_mood_requests, mood_events)
+            }));
+        }
+        workers.push(thread::spawn(move || track_worker(track_rx, event_tx)));
         Self {
-            mood_tx: Some(mood_tx),
+            mood_requests: Some(mood_requests),
             track_tx: Some(track_tx),
             event_rx,
             workers,
@@ -94,17 +160,22 @@ impl Loader {
     }
 
     pub fn submit(&self, request: LoadRequest) -> Result<(), SubmitError> {
-        let sender = match &request {
-            LoadRequest::Mood { .. } => self.mood_tx.as_ref(),
-            LoadRequest::Track { .. } => self.track_tx.as_ref(),
-        };
-        let Some(sender) = sender else {
-            return Err(SubmitError::Stopped);
-        };
-        sender.try_send(request).map_err(|error| match error {
-            TrySendError::Full(_) => SubmitError::Busy,
-            TrySendError::Disconnected(_) => SubmitError::Stopped,
-        })
+        match request {
+            request @ LoadRequest::Mood { .. } => self
+                .mood_requests
+                .as_ref()
+                .ok_or(SubmitError::Stopped)?
+                .submit(request),
+            request @ LoadRequest::Track { .. } => self
+                .track_tx
+                .as_ref()
+                .ok_or(SubmitError::Stopped)?
+                .try_send(request)
+                .map_err(|error| match error {
+                    TrySendError::Full(_) => SubmitError::Busy,
+                    TrySendError::Disconnected(_) => SubmitError::Stopped,
+                }),
+        }
     }
 
     pub fn try_recv(&self) -> Result<LoadEvent, TryRecvError> {
@@ -114,77 +185,93 @@ impl Loader {
 
 impl Drop for Loader {
     fn drop(&mut self) {
-        // Disconnect both sides before joining so a worker blocked on either
-        // bounded channel wakes and exits.
-        self.mood_tx.take();
+        // Stop the latest-wins lane and disconnect the bounded track lane
+        // before joining so both workers wake and exit.
+        if let Some(requests) = self.mood_requests.take() {
+            requests.stop();
+        }
         self.track_tx.take();
         let (_dummy_tx, dummy_rx) = mpsc::channel();
         let event_rx = std::mem::replace(&mut self.event_rx, dummy_rx);
         drop(event_rx);
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            // A blocking HTTP request cannot be interrupted by std channels.
+            // Joining it here would make Q/Esc hang for the request timeout;
+            // detached unfinished workers end with the process instead.
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
         }
     }
 }
 
-fn worker(request_rx: Receiver<LoadRequest>, event_tx: SyncSender<LoadEvent>) {
+fn mood_worker(requests: Arc<MoodRequests>, event_tx: SyncSender<LoadEvent>) {
+    let client = jamendo::Client::from_environment();
+    while let Some(request) = requests.receive() {
+        if event_tx.send(load(&client, request)).is_err() {
+            return;
+        }
+    }
+}
+
+fn track_worker(request_rx: Receiver<LoadRequest>, event_tx: SyncSender<LoadEvent>) {
     let client = jamendo::Client::from_environment();
     while let Ok(request) = request_rx.recv() {
-        if let Err(error) = &client {
-            let event = error_event(
-                request,
-                jamendo::JamendoError::Unavailable(error.to_string()),
-            );
-            if event_tx.send(event).is_err() {
-                return;
-            }
-            continue;
+        if event_tx.send(load(&client, request)).is_err() {
+            return;
         }
-        let client = match client.as_ref() {
-            Ok(client) => client,
-            Err(_) => continue,
-        };
-        let event = match request {
-            LoadRequest::Mood {
+    }
+}
+
+fn load(
+    client: &Result<jamendo::Client, jamendo::JamendoError>,
+    request: LoadRequest,
+) -> LoadEvent {
+    if let Err(error) = client {
+        return error_event(
+            request,
+            jamendo::JamendoError::Unavailable(error.to_string()),
+        );
+    }
+    let client = client
+        .as_ref()
+        .expect("checked Jamendo initialization immediately above");
+    match request {
+        LoadRequest::Mood {
+            generation,
+            mood,
+            offset,
+        } => {
+            let result = client.tracks_for(mood, offset).and_then(|tracks| {
+                let first = tracks
+                    .first()
+                    .ok_or_else(|| jamendo::JamendoError::EmptyResults {
+                        mood: mood.name().to_owned(),
+                        query: mood.search_tags().to_owned(),
+                    })?;
+                let audio = client.download(first)?;
+                Ok(LoadedMood { tracks, audio })
+            });
+            LoadEvent::Mood {
                 generation,
                 mood,
-                offset,
-            } => {
-                let result = client.tracks_for(mood, offset).and_then(|tracks| {
-                    let first =
-                        tracks
-                            .first()
-                            .ok_or_else(|| jamendo::JamendoError::EmptyResults {
-                                mood: mood.name().to_owned(),
-                                query: mood.search_tags().to_owned(),
-                            })?;
-                    let audio = client.download(first)?;
-                    Ok(LoadedMood { tracks, audio })
-                });
-                LoadEvent::Mood {
-                    generation,
-                    mood,
-                    result,
-                }
+                result,
             }
-            LoadRequest::Track {
+        }
+        LoadRequest::Track {
+            generation,
+            mood,
+            index,
+            track,
+        } => {
+            let audio = client.download(&track);
+            LoadEvent::Track {
                 generation,
                 mood,
                 index,
                 track,
-            } => {
-                let audio = client.download(&track);
-                LoadEvent::Track {
-                    generation,
-                    mood,
-                    index,
-                    track,
-                    audio,
-                }
+                audio,
             }
-        };
-        if event_tx.send(event).is_err() {
-            return;
         }
     }
 }
@@ -215,16 +302,26 @@ fn error_event(request: LoadRequest, error: jamendo::JamendoError) -> LoadEvent 
 
 #[cfg(test)]
 mod tests {
-    use super::{LoadEvent, LoadRequest, Loader};
+    use std::sync::Arc;
+
+    use super::{LoadEvent, LoadRequest, Loader, MoodRequests};
     use crate::{jamendo::Track, mood::Mood};
 
     #[test]
-    fn request_queue_is_bounded_and_non_blocking() {
+    fn track_request_queue_is_bounded_and_non_blocking() {
         let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
-        let request = || LoadRequest::Mood {
+        let request = || LoadRequest::Track {
             generation: 1,
             mood: Mood::Calm,
-            offset: 0,
+            index: 1,
+            track: Track {
+                id: "1".to_owned(),
+                name: "prefetch".to_owned(),
+                duration: 60,
+                artist_id: "artist".to_owned(),
+                artist_name: "artist".to_owned(),
+                audio: "https://example.invalid/audio".to_owned(),
+            },
         };
         sender.try_send(request()).unwrap();
         assert!(matches!(
@@ -247,11 +344,11 @@ mod tests {
 
     #[test]
     fn mood_request_is_not_blocked_by_track_prefetch() {
-        let (mood_tx, _mood_rx) = std::sync::mpsc::sync_channel(1);
+        let mood_requests = Arc::new(MoodRequests::new());
         let (track_tx, _track_rx) = std::sync::mpsc::sync_channel(1);
         let (_event_tx, event_rx) = std::sync::mpsc::channel();
         let loader = Loader {
-            mood_tx: Some(mood_tx),
+            mood_requests: Some(mood_requests),
             track_tx: Some(track_tx),
             event_rx,
             workers: Vec::new(),
@@ -280,5 +377,47 @@ mod tests {
             }),
             Ok(())
         );
+    }
+
+    #[test]
+    fn reported_regression_latest_mood_request_replaces_obsolete_pending_request() {
+        let mood_requests = Arc::new(MoodRequests::new());
+        let (track_tx, _track_rx) = std::sync::mpsc::sync_channel(1);
+        let (_event_tx, event_rx) = std::sync::mpsc::channel();
+        let loader = Loader {
+            mood_requests: Some(Arc::clone(&mood_requests)),
+            track_tx: Some(track_tx),
+            event_rx,
+            workers: Vec::new(),
+        };
+        loader
+            .submit(LoadRequest::Mood {
+                generation: 2,
+                mood: Mood::Focused,
+                offset: 0,
+            })
+            .unwrap();
+
+        assert_eq!(
+            loader.submit(LoadRequest::Mood {
+                generation: 3,
+                mood: Mood::Energetic,
+                offset: 0,
+            }),
+            Ok(()),
+            "a newer mood selection was discarded while an obsolete request was pending"
+        );
+        let state = mood_requests
+            .state
+            .lock()
+            .expect("mood request lock poisoned");
+        assert!(matches!(
+            state.latest,
+            Some(LoadRequest::Mood {
+                generation: 3,
+                mood: Mood::Energetic,
+                ..
+            })
+        ));
     }
 }

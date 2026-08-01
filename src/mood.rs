@@ -48,11 +48,11 @@ impl Mood {
 
     pub const fn search_tags(self) -> &'static str {
         match self {
-            Self::Calm => "chillout relaxation",
-            Self::Focused => "instrumental electronic",
-            Self::Energetic => "dance electronic",
-            Self::Passionate => "soul indie pop",
-            Self::FeverDream => "breakcore experimental indie",
+            Self::Calm => "ambient",
+            Self::Focused => "instrumental",
+            Self::Energetic => "dance",
+            Self::Passionate => "pop",
+            Self::FeverDream => "techno",
         }
     }
 
@@ -63,35 +63,35 @@ impl Mood {
                 0xcdd6f4,
                 0x313244,
                 0xfab387,
-                [0x89dceb, 0x94e2d5, 0x89b4fa, 0xb4befe, 0xf2cdcd, 0xa6e3a1],
+                [0x43c6c8, 0x67e8d5, 0x60a5fa, 0x818cf8, 0xa78bfa, 0x5eead4],
             ),
             Self::Focused => Palette::new(
                 0x8bd5ca,
                 0xcad3f5,
                 0x363a4f,
                 0xeed49f,
-                [0xa6da95, 0x8bd5ca, 0x91d7e3, 0xb7bdf8, 0xf4dbd6, 0x7dc4e4],
+                [0x84cc16, 0x22c55e, 0x14b8a6, 0x0ea5e9, 0xfacc15, 0xa3e635],
             ),
             Self::Energetic => Palette::new(
                 0xf5a97f,
                 0xf4dbd6,
                 0x3d3358,
                 0xed8796,
-                [0xf5a97f, 0xeed49f, 0xed8796, 0xf5bde6, 0xc6a0f6, 0x91d7e3],
+                [0xfacc15, 0xf59e0b, 0xf97316, 0xef4444, 0xec4899, 0xa855f7],
             ),
             Self::Passionate => Palette::new(
                 0xe78284,
                 0xf2d5cf,
                 0x45354b,
                 0xef9f76,
-                [0xeebebe, 0xea999c, 0xf4b8e4, 0xca9ee6, 0xe5c890, 0x99d1db],
+                [0x9f1239, 0xbe123c, 0xe11d48, 0xf43f5e, 0xfb7185, 0xc026d3],
             ),
             Self::FeverDream => Palette::new(
                 0xcba6f7,
                 0xf5e0dc,
                 0x30213f,
                 0x94e2d5,
-                [0xf5c2e7, 0xcba6f7, 0x89dceb, 0x94e2d5, 0xfab387, 0xa6e3a1],
+                [0x39ff14, 0x00f5ff, 0x0077ff, 0x8b5cff, 0xff00d4, 0xfff500],
             ),
         }
     }
@@ -153,8 +153,43 @@ mod tests {
 
     #[test]
     fn every_mood_has_jamendo_tags() {
+        let mut queries = std::collections::HashSet::new();
         for mood in Mood::ALL {
             assert!(!mood.search_tags().is_empty());
+            assert!(
+                queries.insert(mood.search_tags()),
+                "{} shares its catalog query with another mood",
+                mood.name()
+            );
+        }
+    }
+
+    #[test]
+    fn reported_regression_waveform_palettes_are_visibly_distinct() {
+        let centers = Mood::ALL.map(|mood| {
+            let grooves = mood.palette().grooves;
+            grooves.iter().fold([0_i32; 3], |mut total, color| {
+                total[0] += i32::from(color.0);
+                total[1] += i32::from(color.1);
+                total[2] += i32::from(color.2);
+                total
+            })
+        });
+        for left in 0..centers.len() {
+            for right in left + 1..centers.len() {
+                let distance = centers[left]
+                    .iter()
+                    .zip(centers[right])
+                    .map(|(left, right)| (left - right).abs())
+                    .sum::<i32>()
+                    / 6;
+                assert!(
+                    distance >= 70,
+                    "{} and {} waveform palettes differ by only {distance}",
+                    Mood::ALL[left].name(),
+                    Mood::ALL[right].name()
+                );
+            }
         }
     }
 }

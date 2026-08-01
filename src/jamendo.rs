@@ -3,6 +3,7 @@ use serde::Deserialize;
 use crate::mood::Mood;
 
 const TRACKS_ENDPOINT: &str = "https://api.jamendo.com/v3.0/tracks/";
+const TRANSIENT_ATTEMPTS: usize = 2;
 
 #[derive(Debug)]
 pub enum JamendoError {
@@ -80,8 +81,47 @@ pub struct Track {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::Client;
     use crate::mood::Mood;
+
+    use super::retryable_status;
+
+    #[test]
+    fn only_safe_transient_http_statuses_are_retryable() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(retryable_status(status));
+        }
+        for status in [400, 401, 403, 404, 422] {
+            assert!(!retryable_status(status));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires live Jamendo access"]
+    fn live_mood_queries_return_distinct_catalogs() {
+        let client = Client::from_environment().expect("Jamendo client should initialize");
+        let catalogs = Mood::ALL.map(|mood| {
+            client
+                .tracks_for(mood, 0)
+                .unwrap_or_else(|error| panic!("{} query failed: {error}", mood.name()))
+                .into_iter()
+                .map(|track| track.id)
+                .collect::<HashSet<_>>()
+        });
+        for left in 0..catalogs.len() {
+            for right in left + 1..catalogs.len() {
+                assert_ne!(
+                    catalogs[left],
+                    catalogs[right],
+                    "{} and {} returned the same song list",
+                    Mood::ALL[left].name(),
+                    Mood::ALL[right].name()
+                );
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires live Jamendo access"]
@@ -145,39 +185,42 @@ impl Client {
     }
 
     pub fn tracks_for(&self, mood: Mood, offset: usize) -> Result<Vec<Track>, JamendoError> {
-        let mut last_empty_query = mood.search_tags();
-        for tags in std::iter::once(mood.search_tags()).chain(mood.search_tags().split_whitespace())
-        {
-            let tracks = self.tracks_for_tags(tags, offset)?;
+        let query = mood.search_tags();
+        // Jamendo can occasionally return a successful but empty response for
+        // a populated fuzzy-tag catalog. Retry the exact mood filter rather
+        // than falling back to a generic tag shared by another mood.
+        for _ in 0..2 {
+            let tracks = self.tracks_for_tags(query, offset)?;
             if !tracks.is_empty() {
                 return Ok(tracks);
             }
-            last_empty_query = tags;
         }
         Err(JamendoError::EmptyResults {
             mood: mood.name().to_owned(),
-            query: last_empty_query.to_owned(),
+            query: query.to_owned(),
         })
     }
 
     fn tracks_for_tags(&self, tags: &str, offset: usize) -> Result<Vec<Track>, JamendoError> {
         let offset = offset.to_string();
         let response = self
-            .http
-            .get(TRACKS_ENDPOINT)
-            .query(&[
-                ("client_id", self.client_id.as_str()),
-                ("format", "json"),
-                ("limit", "50"),
-                ("offset", offset.as_str()),
-                ("audioformat", "mp31"),
-                ("include", "musicinfo"),
-                ("groupby", "artist_id"),
-                ("boost", "popularity_month"),
-                ("fuzzytags", tags),
-            ])
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
+            .retry_get(|| {
+                self.http
+                    .get(TRACKS_ENDPOINT)
+                    .query(&[
+                        ("client_id", self.client_id.as_str()),
+                        ("format", "json"),
+                        ("limit", "50"),
+                        ("offset", offset.as_str()),
+                        ("audioformat", "mp31"),
+                        ("include", "musicinfo"),
+                        ("groupby", "artist_id"),
+                        ("boost", "popularity_month"),
+                        ("fuzzytags", tags),
+                    ])
+                    .send()
+                    .and_then(reqwest::blocking::Response::error_for_status)
+            })
             .map_err(JamendoError::Request)?
             .json::<TracksResponse>()
             .map_err(JamendoError::InvalidResponse)?;
@@ -189,19 +232,52 @@ impl Client {
     }
 
     pub fn download(&self, track: &Track) -> Result<Vec<u8>, JamendoError> {
-        self.http
-            .get(&track.audio)
-            .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|source| JamendoError::Stream {
-                track: track.name.clone(),
-                source,
-            })?
-            .bytes()
-            .map(|bytes| bytes.to_vec())
-            .map_err(|source| JamendoError::Read {
-                track: track.name.clone(),
-                source,
-            })
+        self.retry_get(|| {
+            self.http
+                .get(&track.audio)
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status)
+        })
+        .map_err(|source| JamendoError::Stream {
+            track: track.name.clone(),
+            source,
+        })?
+        .bytes()
+        .map(|bytes| bytes.to_vec())
+        .map_err(|source| JamendoError::Read {
+            track: track.name.clone(),
+            source,
+        })
     }
+
+    /// Catalog and stream requests are idempotent public GETs, so a single
+    /// bounded retry makes intermittent gateway and rate-limit failures far
+    /// less likely to strand the listener without delaying intentional input.
+    fn retry_get<T>(
+        &self,
+        request: impl Fn() -> Result<T, reqwest::Error>,
+    ) -> Result<T, reqwest::Error> {
+        for attempt in 0..TRANSIENT_ATTEMPTS {
+            match request() {
+                Ok(response) => return Ok(response),
+                Err(error) if attempt + 1 < TRANSIENT_ATTEMPTS && retryable(&error) => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("a non-zero retry count always returns from the loop")
+    }
+}
+
+fn retryable(error: &reqwest::Error) -> bool {
+    error.is_timeout()
+        || error.is_connect()
+        || error
+            .status()
+            .is_some_and(|status| retryable_status(status.as_u16()))
+}
+
+const fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
