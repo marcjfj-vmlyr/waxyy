@@ -13,7 +13,14 @@ configured in the author's Kitty terminal. The WAXYY wordmark uses Geist Mono
 Black Italic. Both font files remain licensed under the SIL Open Font License
 included in `assets/fonts/LICENSE.txt`.
 
-## BETA VISUALS
+## Current UI
+
+The current Fever Dream palette, with the live waveform, artist metadata,
+progress-driven tonearm, and stepped volume control:
+
+![Current Waxyy Fever Dream interface](assets/waxyy-ui-preview.png)
+
+## Earlier animated visual
 
 Visuals are in beta and subject to change with each iteration.
 
