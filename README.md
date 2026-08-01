@@ -8,17 +8,10 @@ Black Italic. Both font files remain licensed under the SIL Open Font License
 included in `assets/fonts/LICENSE.txt`.
 
 ## Current UI
-
-The current Fever Dream palette, with the live waveform, artist metadata,
-progress-driven tonearm, and stepped volume control:
+Visuals are in constant flux so expect changes:
 
 ![Current Waxyy Fever Dream interface](assets/waxyy-ui-preview.png)
 
-## Earlier animated visual
-
-Visuals are in beta and subject to change with each iteration.
-
-![Calm record player beta visual](assets/calm-visuals.gif)
 
 ## Run
 
