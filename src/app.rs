@@ -144,7 +144,7 @@ pub fn main_entry() -> Result<(), AppError> {
     }
     if !is_kitty_terminal() {
         return Err(AppError::Usage(
-            "waxyy's interactive player needs Kitty; use --render-preview for a PNG export",
+            "waxyy's interactive player needs Kitty graphics (Kitty, Ghostty, or WezTerm); use --render-preview for a PNG export",
         ));
     }
     let (width, height) = terminal::size()?;
@@ -783,15 +783,32 @@ fn needs_frame(playing: bool, has_track: bool, loading: bool, static_dirty: bool
     static_dirty || (playing && (has_track || loading))
 }
 
+// Terminals other than Kitty that implement the Kitty graphics protocol. WezTerm
+// leaves TERM at xterm-256color, so TERM_PROGRAM is the only reliable signal.
+const KITTY_GRAPHICS_TERMINALS: [&str; 3] = ["kitty", "ghostty", "wezterm"];
+
 fn is_kitty_terminal() -> bool {
     kitty_terminal(
         std::env::var("TERM").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
         std::env::var_os("KITTY_WINDOW_ID").is_some(),
     )
 }
 
-fn kitty_terminal(term: Option<&str>, has_kitty_window_id: bool) -> bool {
-    has_kitty_window_id || term.is_some_and(|term| term.contains("kitty"))
+fn kitty_terminal(
+    term: Option<&str>,
+    term_program: Option<&str>,
+    has_kitty_window_id: bool,
+) -> bool {
+    let known = |value: Option<&str>| {
+        value.is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            KITTY_GRAPHICS_TERMINALS
+                .iter()
+                .any(|name| value.contains(name))
+        })
+    };
+    has_kitty_window_id || known(term) || known(term_program)
 }
 
 const fn terminal_size_supported(width: u16, height: u16) -> bool {
@@ -978,9 +995,25 @@ mod tests {
 
     #[test]
     fn kitty_detection_accepts_native_and_multiplexed_sessions_only_when_supported() {
-        assert!(kitty_terminal(Some("xterm-kitty"), false));
-        assert!(kitty_terminal(Some("screen"), true));
-        assert!(!kitty_terminal(Some("xterm-256color"), false));
+        assert!(kitty_terminal(Some("xterm-kitty"), None, false));
+        assert!(kitty_terminal(Some("screen"), None, true));
+        assert!(!kitty_terminal(Some("xterm-256color"), None, false));
+    }
+
+    #[test]
+    fn kitty_detection_accepts_other_terminals_speaking_the_graphics_protocol() {
+        assert!(kitty_terminal(Some("xterm-ghostty"), Some("ghostty"), false));
+        // WezTerm keeps a generic TERM, so only TERM_PROGRAM identifies it.
+        assert!(kitty_terminal(
+            Some("xterm-256color"),
+            Some("WezTerm"),
+            false
+        ));
+        assert!(!kitty_terminal(
+            Some("xterm-256color"),
+            Some("Apple_Terminal"),
+            false
+        ));
     }
 
     #[test]
